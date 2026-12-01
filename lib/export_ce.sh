@@ -120,7 +120,88 @@ resolve_contained_by() {
         done < "$containers_file"
     fi
     
+    # Chercher le parent dans les Sites
+    local sites_file="${COLLECTED_SITES:-/tmp/bashhound_sites_$$}"
+    if [ -f "$sites_file" ] && [ -s "$sites_file" ]; then
+        while IFS='|' read -r site_dn site_name when_created; do
+            if [ -n "$site_dn" ]; then
+                local site_dn_upper=$(echo "$site_dn" | tr '[:lower:]' '[:upper:]')
+                if [ "$site_dn_upper" = "$parent_dn" ]; then
+                    local site_guid=$(echo -n "$site_dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                    echo "{\"ObjectIdentifier\":\"$site_guid\",\"ObjectType\":\"Site\"}"
+                    return 0
+                fi
+            fi
+        done < "$sites_file"
+    fi
+    
     # Si pas trouvé, retourner null
+    echo "null"
+}
+
+# Resolve ContainedBy for a SiteServer → its Site (skip CN=Servers intermediate)
+resolve_siteserver_contained_by() {
+    local dn_upper="$1"
+    # CN=DC1,CN=SERVERS,CN=DEFAULT-FIRST-SITE-NAME,CN=SITES,... → site DN
+    local site_dn
+    site_dn=$(echo "$dn_upper" | sed -E 's/^CN=[^,]+,CN=SERVERS,//I')
+    if [ -z "$site_dn" ] || [ "$site_dn" = "$dn_upper" ]; then
+        echo "null"
+        return 0
+    fi
+    
+    local sites_file="${COLLECTED_SITES:-/tmp/bashhound_sites_$$}"
+    if [ -f "$sites_file" ] && [ -s "$sites_file" ]; then
+        while IFS='|' read -r site_dn_collected site_name when_created; do
+            local site_dn_upper=$(echo "$site_dn_collected" | tr '[:lower:]' '[:upper:]')
+            if [ "$site_dn_upper" = "$site_dn" ]; then
+                local site_guid=$(echo -n "$site_dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                echo "{\"ObjectIdentifier\":\"$site_guid\",\"ObjectType\":\"Site\"}"
+                return 0
+            fi
+        done < "$sites_file"
+    fi
+    
+    # Fallback: synthesize GUID from derived site DN
+    local site_guid=$(echo -n "$site_dn" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+    echo "{\"ObjectIdentifier\":\"$site_guid\",\"ObjectType\":\"Site\"}"
+}
+
+# Resolve ServerIs (computer SID) for a SiteServer via serverReference DN or dNSHostName
+resolve_siteserver_computer() {
+    local server_ref="$1"
+    local dns_hostname="$2"
+    local computers_file="/tmp/bashhound_computers_$$"
+    
+    if [ ! -f "$computers_file" ] || [ ! -s "$computers_file" ]; then
+        echo "null"
+        return 0
+    fi
+    
+    local server_ref_upper=$(echo "$server_ref" | tr '[:lower:]' '[:upper:]')
+    local dns_lower=$(echo "$dns_hostname" | tr '[:upper:]' '[:lower:]')
+    local dns_short="${dns_lower%%.*}"
+    
+    # computers: dn|sam|sid|...|spns|dns_hostname
+    while IFS='|' read -r dn sam sid _ _ _ _ _ _ _ _ _ dns; do
+        local dn_upper=$(echo "$dn" | tr '[:lower:]' '[:upper:]')
+        local dns_comp=$(echo "$dns" | tr '[:upper:]' '[:lower:]')
+        local sam_clean=$(echo "${sam%\$}" | tr '[:upper:]' '[:lower:]')
+        
+        if [ -n "$server_ref_upper" ] && [ "$dn_upper" = "$server_ref_upper" ]; then
+            echo "{\"ObjectIdentifier\":\"$sid\",\"ObjectType\":\"Computer\"}"
+            return 0
+        fi
+        if [ -n "$dns_lower" ] && [ -n "$dns_comp" ] && [ "$dns_comp" = "$dns_lower" ]; then
+            echo "{\"ObjectIdentifier\":\"$sid\",\"ObjectType\":\"Computer\"}"
+            return 0
+        fi
+        if [ -n "$dns_short" ] && [ "$sam_clean" = "$dns_short" ]; then
+            echo "{\"ObjectIdentifier\":\"$sid\",\"ObjectType\":\"Computer\"}"
+            return 0
+        fi
+    done < "$computers_file"
+    
     echo "null"
 }
 
@@ -414,17 +495,16 @@ export_create_json_files() {
     # Build hostname → SID mapping from computers for SPN resolution
     declare -A hostname_to_sid_map
     if [ -f "$computers_file" ] && [ -s "$computers_file" ]; then
-        while IFS='|' read -r _ comp_sam comp_sid _ _ _ _ _ _ _ _ _ comp_dns _ _ _ _; do
+        # computers: dn|sam|sid|primary_gid|desc|os|when|ll|llts|pwd|uac|spns|dns
+        while IFS='|' read -r _ comp_sam comp_sid _ _ _ _ _ _ _ _ _ comp_dns; do
             if [ -n "$comp_dns" ] && [ -n "$comp_sid" ]; then
                 local dns_lower=$(echo "$comp_dns" | tr '[:upper:]' '[:lower:]')
                 hostname_to_sid_map["$dns_lower"]="$comp_sid"
-                # Also add short hostname (before first dot)
                 local short_dns="${dns_lower%%.*}"
                 hostname_to_sid_map["$short_dns"]="$comp_sid"
             fi
-            # Also try sAMAccountName without $ suffix
             if [ -n "$comp_sam" ] && [ -n "$comp_sid" ]; then
-                local sam_clean="${comp_sam%$}"
+                local sam_clean="${comp_sam%\$}"
                 local sam_lower=$(echo "$sam_clean" | tr '[:upper:]' '[:lower:]')
                 hostname_to_sid_map["$sam_lower"]="$comp_sid"
             fi
@@ -973,7 +1053,7 @@ EOF
         local computers_data=()
         local computer_count=0
         
-        while IFS='|' read -r dn sam sid primary_gid description operating_system when_created last_logon last_logon_ts pwd_last_set uac spns; do
+        while IFS='|' read -r dn sam sid primary_gid description operating_system when_created last_logon last_logon_ts pwd_last_set uac spns dns_hostname; do
             if [ -n "$sam" ]; then
                 local comp_name="${sam%\$}"
                 local domain_sid=$(echo "$sid" | sed 's/-[0-9]*$//')
@@ -994,6 +1074,17 @@ EOF
                 local os_json="null"
                 if [ -n "$operating_system" ]; then
                     os_json=$(printf '%s' "$operating_system" | jq -Rs .)
+                fi
+                
+                local dns_json="null"
+                if [ -n "$dns_hostname" ]; then
+                    dns_json=$(printf '%s' "$dns_hostname" | tr '[:lower:]' '[:upper:]' | jq -Rs .)
+                fi
+                
+                # Prefer real DNS name for the BloodHound "name" property
+                local computer_display="${comp_name_upper}.${domain_upper}"
+                if [ -n "$dns_hostname" ]; then
+                    computer_display=$(echo "$dns_hostname" | tr '[:lower:]' '[:upper:]')
                 fi
                 
                 local uac_enabled="true"
@@ -1035,7 +1126,7 @@ EOF
                 local spns_json="[]"
                 if [ -n "$spns" ]; then
                     local spn_objs=()
-                    IFS='|' read -ra spn_array <<< "$spns"
+                    IFS=';' read -ra spn_array <<< "$spns"
                     for spn in "${spn_array[@]}"; do
                         if [ -n "$spn" ]; then
                             local spn_escaped=$(printf '%s' "$spn" | jq -Rs .)
@@ -1048,6 +1139,7 @@ EOF
                 fi
                 
                 local aces_json=$(build_aces_json "$sid")
+                local contained_by=$(resolve_contained_by "$dn_upper" "$domain_sid")
                 
                 computers_data+=("$(cat <<COMPEOF
 {
@@ -1065,7 +1157,7 @@ EOF
     "isaclprotected": false,
     "lastlogon": $last_logon,
     "lastlogontimestamp": $last_logon_ts,
-    "name": "${comp_name_upper}.${domain_upper}",
+    "name": "$computer_display",
     "operatingsystem": $os_json,
     "passwordnotreqd": $uac_pwd_not_reqd,
     "pwdlastset": $pwd_last_set,
@@ -1076,7 +1168,8 @@ EOF
     "supportedencryptiontypes": [],
     "trustedtoauth": $uac_trusted_to_auth,
     "unconstraineddelegation": $uac_trusted_for_delegation,
-    "whencreated": $when_created
+    "whencreated": $when_created,
+    "dnshostname": $dns_json
   },
   "PrimaryGroupSID": $primary_group_sid,
   "LocalGroups": [],
@@ -2148,6 +2241,165 @@ ISSUANCEEOF
 EOF
             files_created+=("$issuancepolicies_file_out")
             echo "INFO: Créé $issuancepolicies_file_out ($issuancepolicy_count Issuance Policies)" >&2
+        fi
+    fi
+    
+    # -------------------------------------------------------------------------
+    # Sites (RustHound-CE parity)
+    # -------------------------------------------------------------------------
+    local sites_file="/tmp/bashhound_sites_$$"
+    if [ -f "$sites_file" ] && [ -s "$sites_file" ]; then
+        local sites_data=()
+        local site_count=0
+        local domain_sid=$(get_domain_sid_from_collected)
+        local domain_upper=$(echo "$domain" | tr '[:lower:]' '[:upper:]')
+        
+        while IFS='|' read -r dn name when_created; do
+            if [ -n "$dn" ] && [ -n "$name" ]; then
+                [ -z "$when_created" ] && when_created="-1"
+                local dn_upper=$(echo "$dn" | tr '[:lower:]' '[:upper:]')
+                local object_id=$(echo -n "$dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                local site_name_upper=$(echo "$name@$domain_upper" | tr '[:lower:]' '[:upper:]')
+                local aces_json=$(build_aces_json "$object_id")
+                local contained_by=$(resolve_contained_by "$dn_upper" "$domain_sid")
+                
+                sites_data+=("$(cat <<SITEEEOF
+{
+  "Properties": {
+    "domain": "$domain_upper",
+    "name": "$site_name_upper",
+    "distinguishedname": "$dn_upper",
+    "domainsid": "$domain_sid",
+    "objectguid": "$object_id",
+    "doesanyacegrantownerrights": false,
+    "doesanyinheritedacegrantownerrights": false,
+    "isaclprotected": false,
+    "whencreated": $when_created,
+    "objectclass": ["top", "site"]
+  },
+  "Aces": $aces_json,
+  "ObjectIdentifier": "$object_id",
+  "IsDeleted": false,
+  "IsACLProtected": false,
+  "ContainedBy": $contained_by,
+  "ChildObjects": [],
+  "Links": [],
+  "InheritanceHashes": []
+}
+SITEEEOF
+)")
+                ((site_count++))
+            fi
+        done < "$sites_file"
+        
+        if [ ${#sites_data[@]} -gt 0 ]; then
+            local sites_file_out="${output_prefix}_sites_${timestamp}.json"
+            local sites_json=$(IFS=,; echo "${sites_data[*]}")
+            cat > "$sites_file_out" <<EOF
+{
+  "data": [
+    $sites_json
+  ],
+  "meta": {
+    "methods": 0,
+    "type": "sites",
+    "count": $site_count,
+    "version": 6,
+    "collectorversion": "BashHound-CE $version"
+  }
+}
+EOF
+            files_created+=("$sites_file_out")
+            echo "INFO: Créé $sites_file_out ($site_count Sites)" >&2
+        fi
+    fi
+    
+    # -------------------------------------------------------------------------
+    # SiteServers (RustHound-CE parity)
+    # -------------------------------------------------------------------------
+    local siteservers_file="/tmp/bashhound_siteservers_$$"
+    if [ -f "$siteservers_file" ] && [ -s "$siteservers_file" ]; then
+        local siteservers_data=()
+        local siteserver_count=0
+        local domain_sid=$(get_domain_sid_from_collected)
+        local domain_upper=$(echo "$domain" | tr '[:lower:]' '[:upper:]')
+        
+        while IFS='|' read -r dn name dns_hostname server_ref when_created; do
+            if [ -n "$dn" ]; then
+                [ -z "$when_created" ] && when_created="-1"
+                local dn_upper=$(echo "$dn" | tr '[:lower:]' '[:upper:]')
+                local object_id=$(echo -n "$dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                
+                local display_name="$name"
+                [ -z "$display_name" ] && display_name=$(echo "$dn" | grep -oP 'CN=\K[^,]+' | head -1)
+                local name_upper
+                if [ -n "$dns_hostname" ]; then
+                    name_upper=$(echo "$dns_hostname" | tr '[:lower:]' '[:upper:]')
+                else
+                    name_upper=$(echo "$display_name@$domain_upper" | tr '[:lower:]' '[:upper:]')
+                fi
+                
+                local dns_json="null"
+                if [ -n "$dns_hostname" ]; then
+                    dns_json=$(printf '%s' "$dns_hostname" | jq -Rs .)
+                fi
+                local server_ref_json="null"
+                if [ -n "$server_ref" ]; then
+                    server_ref_json=$(printf '%s' "$server_ref" | jq -Rs .)
+                fi
+                
+                local aces_json=$(build_aces_json "$object_id")
+                local contained_by=$(resolve_siteserver_contained_by "$dn_upper")
+                local server_is=$(resolve_siteserver_computer "$server_ref" "$dns_hostname")
+                
+                siteservers_data+=("$(cat <<SITESERVEREOF
+{
+  "Properties": {
+    "domain": "$domain_upper",
+    "name": "$name_upper",
+    "distinguishedname": "$dn_upper",
+    "domainsid": "$domain_sid",
+    "objectguid": "$object_id",
+    "doesanyacegrantownerrights": false,
+    "doesanyinheritedacegrantownerrights": false,
+    "isaclprotected": false,
+    "whencreated": $when_created,
+    "objectclass": ["top", "server"],
+    "dnshostname": $dns_json,
+    "serverreference": $server_ref_json
+  },
+  "Aces": $aces_json,
+  "ObjectIdentifier": "$object_id",
+  "IsDeleted": false,
+  "IsACLProtected": false,
+  "ContainedBy": $contained_by,
+  "ServerIs": $server_is
+}
+SITESERVEREOF
+)")
+                ((siteserver_count++))
+            fi
+        done < "$siteservers_file"
+        
+        if [ ${#siteservers_data[@]} -gt 0 ]; then
+            local siteservers_file_out="${output_prefix}_siteservers_${timestamp}.json"
+            local siteservers_json=$(IFS=,; echo "${siteservers_data[*]}")
+            cat > "$siteservers_file_out" <<EOF
+{
+  "data": [
+    $siteservers_json
+  ],
+  "meta": {
+    "methods": 0,
+    "type": "siteservers",
+    "count": $siteserver_count,
+    "version": 6,
+    "collectorversion": "BashHound-CE $version"
+  }
+}
+EOF
+            files_created+=("$siteservers_file_out")
+            echo "INFO: Créé $siteservers_file_out ($siteserver_count SiteServers)" >&2
         fi
     fi
     

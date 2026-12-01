@@ -57,9 +57,11 @@ COLLECTED_NTAUTHSTORES="/tmp/bashhound_ntauthstores_$$"
 COLLECTED_AIACAS="/tmp/bashhound_aiacas_$$"
 COLLECTED_ROOTCAS="/tmp/bashhound_rootcas_$$"
 COLLECTED_ISSUANCEPOLICIES="/tmp/bashhound_issuancepolicies_$$"
+COLLECTED_SITES="/tmp/bashhound_sites_$$"
+COLLECTED_SITESERVERS="/tmp/bashhound_siteservers_$$"
 
 # Export variables for export_ce.sh to use (needed for ContainedBy resolution)
-export COLLECTED_OUS COLLECTED_CONTAINERS COLLECTED_CERTTEMPLATES COLLECTED_ENTERPRISECAS COLLECTED_NTAUTHSTORES COLLECTED_AIACAS COLLECTED_ROOTCAS COLLECTED_ISSUANCEPOLICIES
+export COLLECTED_OUS COLLECTED_CONTAINERS COLLECTED_CERTTEMPLATES COLLECTED_ENTERPRISECAS COLLECTED_NTAUTHSTORES COLLECTED_AIACAS COLLECTED_ROOTCAS COLLECTED_ISSUANCEPOLICIES COLLECTED_SITES COLLECTED_SITESERVERS
 
 # Cleanup temporary files on script exit
 # Note: Cleanup is now handled by the main script after export to avoid
@@ -363,6 +365,7 @@ collect_computers() {
             
             local description=$(extract_attribute_value "$line" "description")
             local operating_system=$(extract_attribute_value "$line" "operatingSystem")
+            local dns_hostname=$(extract_attribute_value "$line" "dNSHostName")
             local when_created=$(extract_filetime_timestamp "$line" "whenCreated")
             local last_logon=$(extract_filetime_timestamp "$line" "lastLogon")
             local last_logon_ts=$(extract_filetime_timestamp "$line" "lastLogonTimestamp")
@@ -370,6 +373,8 @@ collect_computers() {
             local uac=$(extract_uac_flags "$line")
             
             local spns=$(extract_multi_valued_attribute "$line" "servicePrincipalName")
+            # Sanitize: multi-valued fields must not contain '|' (record separator)
+            local spns_safe="${spns//|/;}"
             
             if [ -z "$sam" ] && [ -n "$dn" ]; then
                 sam=$(echo "$dn" | grep -oP 'CN=\K[^,]+' | head -1)
@@ -380,7 +385,8 @@ collect_computers() {
             fi
             
             if [ -n "$dn" ] && [ -n "$sid" ]; then
-                echo "$dn|$sam|$sid|$primary_gid|$description|$operating_system|$when_created|$last_logon|$last_logon_ts|$pwd_last_set|$uac|$spns" >> "$COLLECTED_COMPUTERS"
+                # Format: dn|sam|sid|primary_gid|description|os|when_created|last_logon|last_logon_ts|pwd_last_set|uac|spns|dns_hostname
+                echo "$dn|$sam|$sid|$primary_gid|$description|$operating_system|$when_created|$last_logon|$last_logon_ts|$pwd_last_set|$uac|$spns_safe|$dns_hostname" >> "$COLLECTED_COMPUTERS"
                 
                 local aces=$(extract_aces_from_ldap_response "$line")
                 if [ -n "$aces" ]; then
@@ -1024,4 +1030,114 @@ collect_issuancepolicies() {
     done <<< "$results"
     
     echo "INFO: $count Issuance Policies collectées" >&2
+}
+
+################################################################################
+# collect_sites - Collect AD Sites (CN=Sites,CN=Configuration,...)
+# BloodHound CE type: sites (RustHound-CE parity)
+################################################################################
+collect_sites() {
+    echo "INFO: Collecte des Sites AD..." >&2
+    
+    > "$COLLECTED_SITES"
+    
+    local count=0
+    local attributes="distinguishedName,name,whenCreated,nTSecurityDescriptor"
+    local sites_dn="CN=Sites,CN=Configuration,$DOMAIN_DN"
+    local results
+    results=$(ldap_search "$sites_dn" 2 "(objectClass=site)" "$attributes")
+    
+    if [ -z "$results" ]; then
+        echo "WARN: Aucun Site trouvé" >&2
+        return 1
+    fi
+    
+    while IFS= read -r line; do
+        if [ -n "$line" ] && [[ "$line" =~ ^308 ]]; then
+            local dn=$(extract_dn_from_response "$line")
+            local name=$(extract_attribute_value "$line" "name")
+            local when_created=$(extract_filetime_timestamp "$line" "whenCreated")
+            [ -z "$when_created" ] && when_created="-1"
+            
+            if [ -z "$name" ] && [ -n "$dn" ]; then
+                name=$(echo "$dn" | grep -oP 'CN=\K[^,]+' | head -1)
+            fi
+            
+            if [ -n "$dn" ] && [ -n "$name" ]; then
+                echo "$dn|$name|$when_created" >> "$COLLECTED_SITES"
+                
+                local dn_upper=$(echo "$dn" | tr '[:lower:]' '[:upper:]')
+                local object_id=$(echo -n "$dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                
+                local aces=$(extract_aces_from_ldap_response "$line")
+                if [ -n "$aces" ]; then
+                    while IFS='|' read -r principal_sid right_name is_inherited; do
+                        if [ -n "$principal_sid" ] && [ -n "$right_name" ]; then
+                            echo "$object_id|Site|$principal_sid|$right_name|$is_inherited" >> "$COLLECTED_ACES"
+                        fi
+                    done <<< "$aces"
+                fi
+                
+                ((count++))
+            fi
+        fi
+    done <<< "$results"
+    
+    echo "INFO: $count Sites collectés" >&2
+}
+
+################################################################################
+# collect_siteservers - Collect site servers (objectClass=server under Sites)
+# BloodHound CE type: siteservers (RustHound-CE parity)
+################################################################################
+collect_siteservers() {
+    echo "INFO: Collecte des SiteServers..." >&2
+    
+    > "$COLLECTED_SITESERVERS"
+    
+    local count=0
+    local attributes="distinguishedName,name,dNSHostName,serverReference,whenCreated,nTSecurityDescriptor"
+    local sites_dn="CN=Sites,CN=Configuration,$DOMAIN_DN"
+    local results
+    results=$(ldap_search "$sites_dn" 2 "(objectClass=server)" "$attributes")
+    
+    if [ -z "$results" ]; then
+        echo "WARN: Aucun SiteServer trouvé" >&2
+        return 1
+    fi
+    
+    while IFS= read -r line; do
+        if [ -n "$line" ] && [[ "$line" =~ ^308 ]]; then
+            local dn=$(extract_dn_from_response "$line")
+            local name=$(extract_attribute_value "$line" "name")
+            local dns_hostname=$(extract_attribute_value "$line" "dNSHostName")
+            local server_ref=$(extract_attribute_value "$line" "serverReference")
+            local when_created=$(extract_filetime_timestamp "$line" "whenCreated")
+            [ -z "$when_created" ] && when_created="-1"
+            
+            if [ -z "$name" ] && [ -n "$dn" ]; then
+                name=$(echo "$dn" | grep -oP 'CN=\K[^,]+' | head -1)
+            fi
+            
+            if [ -n "$dn" ]; then
+                echo "$dn|$name|$dns_hostname|$server_ref|$when_created" >> "$COLLECTED_SITESERVERS"
+                
+                local dn_upper=$(echo "$dn" | tr '[:lower:]' '[:upper:]')
+                local object_id=$(echo -n "$dn_upper" | md5sum | awk '{print toupper($1)}' | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\)/\1-\2-\3-\4-\5/')
+                
+                local aces=$(extract_aces_from_ldap_response "$line")
+                if [ -n "$aces" ]; then
+                    while IFS='|' read -r principal_sid right_name is_inherited; do
+                        if [ -n "$principal_sid" ] && [ -n "$right_name" ]; then
+                            echo "$object_id|SiteServer|$principal_sid|$right_name|$is_inherited" >> "$COLLECTED_ACES"
+                        fi
+                    done <<< "$aces"
+                fi
+                
+                ((count++))
+            fi
+        fi
+    done <<< "$results"
+    
+    echo "INFO: $count SiteServers collectés" >&2
 }

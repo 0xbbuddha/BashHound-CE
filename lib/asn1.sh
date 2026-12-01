@@ -250,13 +250,17 @@ asn1_encode_enumerated() {
 
 asn1_decode_length() {
     local hex_data="$1"
-    local first_byte="0x${hex_data:0:2}"
+    # Force decimal: bash [ ] does not accept "0xNN" as an integer on all systems
+    local first_byte=$((16#${hex_data:0:2}))
     
     if [ "$first_byte" -lt 128 ]; then
         echo "$first_byte,2"
     else
         local num_octets=$((first_byte & 0x7f))
         local length_hex="${hex_data:2:$((num_octets * 2))}"
+        # Strip leading zeros for 16# (bash rejects 16#00000068 on some versions)
+        length_hex=$(echo "$length_hex" | sed 's/^0*//')
+        [ -z "$length_hex" ] && length_hex="0"
         local length=$((16#$length_hex))
         echo "$length,$((2 + num_octets * 2))"
     fi
@@ -264,7 +268,7 @@ asn1_decode_length() {
 
 asn1_decode_integer() {
     local hex_data="$1"
-    local tag="0x${hex_data:0:2}"
+    local tag=$((16#${hex_data:0:2}))
     
     if [ "$tag" -ne "$ASN1_INTEGER" ]; then
         echo "ERROR: Not an INTEGER tag" >&2
@@ -276,6 +280,8 @@ asn1_decode_integer() {
     local consumed=$(echo "$length_info" | cut -d',' -f2)
     
     local value_hex="${hex_data:$((2 + consumed)):$((length * 2))}"
+    value_hex=$(echo "$value_hex" | sed 's/^0*//')
+    [ -z "$value_hex" ] && value_hex="0"
     local value=$((16#$value_hex))
     
     echo "$value"
@@ -283,7 +289,7 @@ asn1_decode_integer() {
 
 asn1_decode_octet_string() {
     local hex_data="$1"
-    local tag="0x${hex_data:0:2}"
+    local tag=$((16#${hex_data:0:2}))
     
     if [ "$tag" -ne "$ASN1_OCTET_STRING" ]; then
         echo "ERROR: Not an OCTET STRING tag" >&2
@@ -306,7 +312,8 @@ asn1_parse_tlv() {
         return 1
     fi
     
-    local tag="0x${hex_data:0:2}"
+    # Keep tag as 2 hex chars (no 0x) so callers can compare with "61"/"64"/"65"
+    local tag="${hex_data:0:2}"
     local length_info=$(asn1_decode_length "${hex_data:2}")
     local length=$(echo "$length_info" | cut -d',' -f1)
     local length_bytes=$(echo "$length_info" | cut -d',' -f2)

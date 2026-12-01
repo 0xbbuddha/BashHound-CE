@@ -186,9 +186,11 @@ ldap_connect_tls() {
         return 1
     fi
     
-    # Open file descriptors to FIFOs
-    exec 3>"$fifo_in" 2>/dev/null   # FD 3: write to openssl
-    exec 4<"$fifo_out" 2>/dev/null  # FD 4: read from openssl
+    # Open file descriptors to FIFOs.
+    # CRITICAL: never write `exec N>... 2>/dev/null` — that permanently redirects
+    # the shell's stderr to /dev/null (and swallows all later ERROR/INFO logs).
+    { exec 3>"$fifo_in"; } 2>/dev/null   # FD 3: write to openssl
+    { exec 4<"$fifo_out"; } 2>/dev/null  # FD 4: read from openssl
     
     LDAP_FD=3
     LDAP_USE_TLS=true
@@ -244,14 +246,15 @@ ldap_reconnect() {
 ldap_disconnect() {
     if [ -n "$LDAP_FD" ]; then
         if [ "$LDAP_USE_TLS" = "true" ]; then
-            # Close file descriptors
-            exec 3>&- 2>/dev/null  # Close write to FIFO
-            exec 4<&- 2>/dev/null  # Close read from FIFO
+            # Close file descriptors (keep stderr intact — see ldap_connect_tls)
+            { exec 3>&-; } 2>/dev/null
+            { exec 4<&-; } 2>/dev/null
             
             # Terminate openssl process
             if [ -n "$LDAP_OPENSSL_PID" ]; then
                 kill "$LDAP_OPENSSL_PID" 2>/dev/null
                 wait "$LDAP_OPENSSL_PID" 2>/dev/null
+                LDAP_OPENSSL_PID=""
             fi
             
             # Remove FIFOs
@@ -261,7 +264,7 @@ ldap_disconnect() {
             echo "INFO: Connexion LDAPS fermée" >&2
         else
             # Close plain TCP connection
-            exec 3>&-
+            { exec 3>&-; } 2>/dev/null
             echo "INFO: Connexion LDAP fermée" >&2
         fi
         LDAP_FD=""
@@ -427,23 +430,29 @@ ldap_bind() {
     fi
     
     [ "$LDAP_DEBUG" = "true" ] && echo "DEBUG: Attente de la réponse Bind..." >&2
-    local response=$(ldap_receive_message)
-    if [ $? -ne 0 ]; then
+    # Do NOT use `local response=$(...)` — `local` resets $? to 0 in Bash
+    local response=""
+    response=$(ldap_receive_message)
+    local recv_rc=$?
+    if [ $recv_rc -ne 0 ] || [ -z "$response" ]; then
         echo "ERROR: Échec de réception de la réponse Bind" >&2
         return 1
     fi
     
     [ "$LDAP_DEBUG" = "true" ] && echo "DEBUG: Réponse Bind complète: $response" >&2
     
-    if [[ "$response" =~ 61 ]]; then
+    local app_tag
+    app_tag=$(ldap_message_app_tag "$response")
+    if [ "$app_tag" = "61" ]; then
         [ "$LDAP_DEBUG" = "true" ] && echo "DEBUG: Tag BindResponse (0x61) trouvé" >&2
         
-        if [[ "$response" =~ 0a0100 ]]; then
+        local result_code
+        result_code=$(ldap_message_result_code "$response")
+        if [ "$result_code" = "00" ]; then
             echo "INFO: Bind réussi (resultCode=0)" >&2
             return 0
-        elif [[ "$response" =~ 0a01([0-9a-f]{2}) ]]; then
-            local error_code="0x${BASH_REMATCH[1]}"
-            local error_code_dec=$((error_code))
+        elif [ -n "$result_code" ]; then
+            local error_code_dec=$((16#$result_code))
             echo "ERROR: Bind échoué - resultCode=$error_code_dec" >&2
             
             case $error_code_dec in
@@ -462,7 +471,7 @@ ldap_bind() {
             return 1
         fi
     else
-        echo "ERROR: Tag BindResponse (0x61) non trouvé dans la réponse" >&2
+        echo "ERROR: Tag BindResponse (0x61) non trouvé dans la réponse (tag=$app_tag)" >&2
         return 1
     fi
 }
@@ -523,16 +532,17 @@ ldap_search() {
     local done=false
     
     while [ "$done" = false ]; do
-        local response=$(ldap_receive_message)
-        if [ $? -ne 0 ]; then
+        local response=""
+        response=$(ldap_receive_message)
+        local recv_rc=$?
+        if [ $recv_rc -ne 0 ] || [ -z "$response" ]; then
             echo "ERROR: Échec de réception de la réponse Search" >&2
             break
         fi
 
-        # Identify message type from application tag at byte 9 (position 18 in hex)
-        # Format: 30 84 LLLLLLLL 02 01 MM TT ...
-        # where MM=messageID (1 byte), TT=application tag
-        local app_tag="${response:18:2}"
+        # Identify protocolOp tag by properly parsing BER (short or long length form)
+        local app_tag
+        app_tag=$(ldap_message_app_tag "$response")
         [ "$LDAP_DEBUG" = "true" ] && echo "DEBUG_SEARCH: app_tag=$app_tag len=${#response} hex=${response:0:30}" >&2
 
         if [ "$app_tag" = "64" ]; then
@@ -541,11 +551,12 @@ ldap_search() {
         elif [ "$app_tag" = "65" ]; then
             # SearchResultDone
             done=true
-            local result_code="${response:28:2}"
+            local result_code
+            result_code=$(ldap_message_result_code "$response")
             if [ "$result_code" = "00" ]; then
                 echo "INFO: Recherche terminée avec succès (${#results[@]} résultats)" >&2
             else
-                echo "WARN: Recherche terminée avec erreur (code=0x$result_code)" >&2
+                echo "WARN: Recherche terminée avec erreur (code=0x${result_code:-??})" >&2
             fi
         elif [ "$app_tag" = "73" ]; then
             # SearchResultReference - ignore referrals
@@ -557,6 +568,123 @@ ldap_search() {
     done
     
     printf '%s\n' "${results[@]}"
+}
+
+################################################################################
+# ldap_message_app_tag - Extract LDAP protocolOp tag from a full LDAPMessage
+#
+# Walks ASN.1 BER properly so both short-form and long-form lengths work.
+# AD commonly uses 4-byte long-form lengths (30 84 ...).
+#
+# Returns: two hex chars (e.g. "61", "64", "65") or empty on failure
+################################################################################
+ldap_message_app_tag() {
+    local response="$1"
+    local tlv content msgid_total rest
+    
+    tlv=$(asn1_parse_tlv "$response") || return 1
+    content=$(echo "$tlv" | cut -d',' -f3)
+    [ -z "$content" ] && return 1
+    
+    tlv=$(asn1_parse_tlv "$content") || return 1
+    msgid_total=$(echo "$tlv" | cut -d',' -f4)
+    rest="${content:$msgid_total}"
+    echo "${rest:0:2}"
+}
+
+################################################################################
+# ldap_message_result_code - Extract LDAP resultCode (ENUMERATED) from a message
+#
+# Works for BindResponse / SearchResultDone / etc. where the protocolOp content
+# starts with resultCode ENUMERATED (tag 0x0a).
+#
+# Returns: two hex chars (e.g. "00", "31") or empty on failure
+################################################################################
+ldap_message_result_code() {
+    local response="$1"
+    local tlv content msgid_total rest op_tlv op_content
+    
+    tlv=$(asn1_parse_tlv "$response") || return 1
+    content=$(echo "$tlv" | cut -d',' -f3)
+    tlv=$(asn1_parse_tlv "$content") || return 1
+    msgid_total=$(echo "$tlv" | cut -d',' -f4)
+    rest="${content:$msgid_total}"
+    
+    op_tlv=$(asn1_parse_tlv "$rest") || return 1
+    op_content=$(echo "$op_tlv" | cut -d',' -f3)
+    
+    # resultCode is ENUMERATED 0x0a
+    if [ "${op_content:0:2}" = "0a" ]; then
+        tlv=$(asn1_parse_tlv "$op_content") || return 1
+        echo "$(echo "$tlv" | cut -d',' -f3)"
+        return 0
+    fi
+    return 1
+}
+
+################################################################################
+# ldap_discover_naming_context - Anonymous rootDSE query for defaultNamingContext
+#
+# Used when -d is an IP address so we can recover the real AD domain DN/FQDN
+# before binding with a proper user@domain UPN.
+#
+# Returns: DN string (e.g. DC=ping,DC=htb) on stdout, or empty on failure
+################################################################################
+ldap_discover_naming_context() {
+    local results=""
+    local line=""
+    local dn=""
+    local attr_hex
+    
+    echo "INFO: Découverte du domaine via rootDSE (defaultNamingContext)..." >&2
+    results=$(ldap_search "" 0 "(objectClass=*)" "defaultNamingContext" "false")
+    
+    attr_hex=$(printf '%s' "defaultNamingContext" | xxd -p | tr -d '\n')
+    
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        if [[ "$line" =~ ${attr_hex}31 ]]; then
+            # Prefer ldap_parser helper when available
+            if declare -F extract_attribute_value >/dev/null 2>&1; then
+                dn=$(extract_attribute_value "$line" "defaultNamingContext")
+            fi
+            # Fallback: decode first OCTET STRING after the attribute SET header
+            if [ -z "$dn" ] && [[ "$line" =~ ${attr_hex}31([0-9a-f]+) ]]; then
+                local after="${BASH_REMATCH[1]}"
+                # Skip SET length (short or long form) then read 04 LL value
+                local first=$((16#${after:0:2}))
+                if [ "$first" -ge 128 ]; then
+                    local n=$((first & 0x7f))
+                    after="${after:$((2 + n * 2))}"
+                else
+                    after="${after:2}"
+                fi
+                if [[ "$after" =~ ^04([0-9a-f]{2})([0-9a-f]+) ]]; then
+                    local vlen=$((16#${BASH_REMATCH[1]}))
+                    local rem="${BASH_REMATCH[2]}"
+                    if [ "$vlen" -ge 128 ]; then
+                        local n=$((vlen & 0x7f))
+                        local vlen_hex="${rem:0:$((n * 2))}"
+                        vlen_hex=$(echo "$vlen_hex" | sed 's/^0*//')
+                        [ -z "$vlen_hex" ] && vlen_hex="0"
+                        vlen=$((16#$vlen_hex))
+                        rem="${rem:$((n * 2))}"
+                    fi
+                    dn=$(printf '%s' "${rem:0:$((vlen * 2))}" | xxd -r -p 2>/dev/null)
+                fi
+            fi
+            [ -n "$dn" ] && break
+        fi
+    done <<< "$results"
+    
+    if [ -n "$dn" ]; then
+        echo "INFO: defaultNamingContext=$dn" >&2
+        echo "$dn"
+        return 0
+    fi
+    
+    echo "ERROR: Impossible de découvrir defaultNamingContext" >&2
+    return 1
 }
 
 ldap_encode_filter() {
@@ -622,12 +750,27 @@ ldap_encode_attributes() {
 ldap_unbind() {
     echo "INFO: Unbind LDAP" >&2
     
-    local unbind_request="4200"
+    # If the TLS helper already died (common after a long collection: DC idle
+    # timeout / openssl exit), there is nothing to unbind — just clean up.
+    # Never auto-reconnect here: we are shutting down on purpose.
+    if [ "$LDAP_USE_TLS" = "true" ] && [ -n "$LDAP_OPENSSL_PID" ]; then
+        if ! kill -0 "$LDAP_OPENSSL_PID" 2>/dev/null; then
+            [ "$LDAP_DEBUG" = "true" ] && echo "DEBUG: openssl déjà terminé, skip UnbindRequest" >&2
+            LDAP_AUTO_RECONNECT=false
+            ldap_disconnect
+            return 0
+        fi
+    fi
     
-    local ldap_message=$(ldap_create_message "$LDAP_MESSAGE_ID" "$unbind_request")
+    local unbind_request="4200"
+    local ldap_message
+    ldap_message=$(ldap_create_message "$LDAP_MESSAGE_ID" "$unbind_request")
     ((LDAP_MESSAGE_ID++))
     
-    ldap_send_message "$ldap_message"
+    local saved_reconnect="$LDAP_AUTO_RECONNECT"
+    LDAP_AUTO_RECONNECT=false
+    ldap_send_message "$ldap_message" 2>/dev/null || true
+    LDAP_AUTO_RECONNECT="$saved_reconnect"
     
     ldap_disconnect
 }

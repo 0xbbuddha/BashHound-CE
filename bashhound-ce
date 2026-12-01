@@ -60,10 +60,12 @@ PASSWORD=""                # Authentication password
 LDAP_SERVER=""             # DC/LDAP server address
 LDAP_PORT="389"            # LDAP port (389 for plain, 636 for TLS)
 USE_LDAPS=false            # Whether to use LDAPS (TLS encryption)
-OUTPUT_FILE=""             # Custom output filename (optional)
+OUTPUT_DIR="."             # Output directory for JSON/ZIP (RustHound-CE -o)
 COLLECTION_METHOD="All"    # Collection method (All, DCOnly, Session, etc.)
+ZIP_OUTPUT=true            # Create ZIP archive (RustHound-CE -z; on by default)
 ZIP_ONLY=false             # Delete JSON files after creating ZIP
 VERBOSE=false              # Enable verbose/debug output
+DO_ZIP=true                # Internal: whether to zip at the end
 
 # Logging functions for consistent output formatting
 log_info() {
@@ -84,6 +86,25 @@ log_error() {
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR bashhound_ce::${module}] ${message}" >&2
 }
 
+# Returns 0 if value looks like an IPv4 address
+is_ipv4() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+# DC=ping,DC=htb -> ping.htb
+naming_context_to_domain() {
+    echo "$1" | sed 's/[Dd][Cc]=//g; s/,/./g'
+}
+
+# True if hostname resolves via getent/host/DNS
+host_resolves() {
+    local host="$1"
+    is_ipv4 "$host" && return 0
+    getent hosts "$host" >/dev/null 2>&1 && return 0
+    host "$host" >/dev/null 2>&1 && return 0
+    return 1
+}
+
 show_banner() {
     local timestamp=$(date '+%H:%M:%S on %m/%d/%y')
     echo "---------------------------------------------------"
@@ -96,34 +117,37 @@ show_banner() {
 show_usage() {
     cat <<EOF
 BashHound-CE - BloodHound Community Edition collector in pure Bash
+Inspired by RustHound-CE / SharpHound
 
 Usage: $0 [options]
 
 Mandatory options:
-    -d, --domain DOMAIN          Domain Active Directory (example: domain.local)
+    -d, --domain DOMAIN          AD domain (domain.local) or DC IP (auto-discovered)
 
-Optional options:
-    -u, --ldapuser USERNAME          Username
-    -p, --ldappassword PASSWORD      Password user
-    -f, --ldapfqdn FQDN          LDAP server / Domain Controller
-    -o, --output FILE            Output file (default: bloodhound_TIMESTAMP.json)
-    -c, --collection METHOD      Collection method (default: All)
-                                 Values: All, DCOnly, Session, LoggedOn, Trusts, ACL, Group
-    --zip-only                   Delete JSON files after creating the ZIP
-    --port PORT                  LDAP port (default: 389 for LDAP, 636 for LDAPS)
-    --ldaps                      Use LDAPS (TLS) - equivalent to --port 636
-    --no-tls                     Force LDAP without TLS even on port 636
-    -v, --verbose                Verbose mode (display all messages)
-    -V, --version                Display version information
-    -h, --help                   Display this help
+Optional values (RustHound-CE compatible):
+    -u, --ldapuser USER           Username (user, user@domain, DOMAIN\\user)
+    -p, --ldappassword PASS       Password (prompted if omitted)
+    -f, --ldapfqdn FQDN           Domain Controller FQDN
+    -i, --ldapip IP               Domain Controller IP (alias of -f when IP)
+    -P, --ldapport PORT           LDAP port (default: 389, or 636 with --ldaps)
+    -o, --output DIR              Output directory for JSON/ZIP (default: .)
+    -c, --collection METHOD       Collection method (default: All)
+    -z, --zip                     Compress JSON files into a ZIP (default: on)
+    --zip-only                    Delete JSON files after creating the ZIP
+    --ldaps                       Force LDAPS (port 636)
+    --no-tls                      Force plain LDAP even on port 636
+    -v, --verbose                 Verbose / debug mode
+    -V, --version                 Display version
+    -h, --help                    Display this help
 
 Collection Methods:
-    All       - Collect all data (default)
-    DCOnly    - Collect only from the DC (no sessions)
-    Session   - Collect only sessions
-    Trusts    - Collect only trusts
-    ACL       - Collect only ACLs
-    Group     - Collect only group memberships
+    All       - Full LDAP collection including AD CS + Sites (default)
+    DCOnly    - Same as All (LDAP only, no member-machine connections)
+    LdapOnly  - LDAP objects only (no AD CS extras beyond core)
+    Group     - Domain + groups memberships
+    Trusts    - Domain trusts only
+    ACL       - Objects needed for ACL analysis (users/groups/computers/OUs/GPOs)
+    Session   - Not available in pure Bash (needs RPC) — use RustHound-CE
 
 EOF
 }
@@ -135,7 +159,7 @@ parse_arguments() {
                 DOMAIN="$2"
                 shift 2
                 ;;
-            -u|--ldapuser)
+            -u|--ldapuser|--ldapusername)
                 USERNAME="$2"
                 shift 2
                 ;;
@@ -147,15 +171,19 @@ parse_arguments() {
                 LDAP_SERVER="$2"
                 shift 2
                 ;;
-            -o|--output)
-                OUTPUT_FILE="$2"
+            -i|--ldapip)
+                LDAP_SERVER="$2"
                 shift 2
                 ;;
-            -c|--collection)
+            -o|--output)
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            -c|--collection|--collectionmethod)
                 COLLECTION_METHOD="$2"
                 shift 2
                 ;;
-            --port)
+            --port|-P|--ldapport)
                 LDAP_PORT="$2"
                 shift 2
                 ;;
@@ -164,8 +192,15 @@ parse_arguments() {
                 LDAP_PORT="636"
                 shift
                 ;;
+            -z|--zip)
+                ZIP_OUTPUT=true
+                DO_ZIP=true
+                shift
+                ;;
             --zip-only)
                 ZIP_ONLY=true
+                ZIP_OUTPUT=true
+                DO_ZIP=true
                 shift
                 ;;
             -v|--verbose)
@@ -202,9 +237,50 @@ parse_arguments() {
         exit 1
     fi
     
-    if [ -z "$OUTPUT_FILE" ]; then
-        OUTPUT_FILE="bloodhound_$(date +%Y%m%d_%H%M%S).json"
+    if [ -z "$PASSWORD" ] && [ -n "$USERNAME" ]; then
+        read -r -s -p "Password: " PASSWORD
+        echo "" >&2
     fi
+    
+    mkdir -p "$OUTPUT_DIR" 2>/dev/null || {
+        log_error "main" "Cannot create output directory: $OUTPUT_DIR"
+        exit 1
+    }
+}
+
+# Run one collector honouring verbosity (stdout suppressed unless -v)
+run_collector() {
+    local fn="$1"
+    if [ "$VERBOSE" = "true" ]; then
+        "$fn" 2>&1 || true
+    else
+        "$fn" >/dev/null 2>&1 || true
+    fi
+}
+
+# Full LDAP collection set (RustHound DCOnly / All without RPC)
+collect_all_ldap() {
+    run_collector collector_init_domain_wrapper
+    run_collector collect_domain_info
+    run_collector collect_users
+    run_collector collect_groups
+    run_collector collect_computers
+    run_collector collect_gpos
+    run_collector collect_ous
+    run_collector collect_containers
+    run_collector collect_trusts
+    run_collector collect_sites
+    run_collector collect_siteservers
+    run_collector collect_cert_templates
+    run_collector collect_enterprise_cas
+    run_collector collect_ntauthstores
+    run_collector collect_aiacas
+    run_collector collect_rootcas
+    run_collector collect_issuancepolicies
+}
+
+collector_init_domain_wrapper() {
+    collector_init_domain "$DOMAIN"
 }
 
 ################################################################################
@@ -258,6 +334,15 @@ main() {
     log_info "main" "Verbosity level: $([ "$VERBOSE" = "true" ] && echo "Debug" || echo "Info")"
     log_info "main" "Collection method: $COLLECTION_METHOD"
     
+    # If -d is an IP, treat it as the DC address and discover the real domain later
+    local discover_domain=false
+    if is_ipv4 "$DOMAIN"; then
+        discover_domain=true
+        if [ -z "$LDAP_SERVER" ]; then
+            LDAP_SERVER="$DOMAIN"
+        fi
+    fi
+    
     # Auto-detect LDAP server (DC) if not provided
     if [ -z "$LDAP_SERVER" ]; then
         # Try SRV record lookup first
@@ -265,6 +350,18 @@ main() {
         # Fallback to domain name if SRV lookup fails
         if [ -z "$LDAP_SERVER" ]; then
             LDAP_SERVER="$DOMAIN"
+        fi
+    fi
+    
+    # If -f hostname does not resolve but -d is an IP, fall back to the IP
+    if ! host_resolves "$LDAP_SERVER"; then
+        if is_ipv4 "$DOMAIN"; then
+            log_warn "main" "Cannot resolve $LDAP_SERVER, falling back to $DOMAIN"
+            LDAP_SERVER="$DOMAIN"
+            discover_domain=true
+        else
+            log_error "ldap" "Cannot resolve LDAP server: $LDAP_SERVER"
+            exit 1
         fi
     fi
     
@@ -276,43 +373,95 @@ main() {
     
     # Establish LDAP connection (with or without TLS)
     # Filter output based on verbosity level
+    local connect_rc=0
     if [ "$VERBOSE" = "true" ]; then
-        ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls"
+        ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls" || connect_rc=$?
     else
         # Suppress INFO/DEBUG messages in non-verbose mode
         local tmplog="/tmp/bashhound_log_$$"
-        ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls" 2>"$tmplog"
+        ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls" 2>"$tmplog" || connect_rc=$?
         grep -vE "INFO:|DEBUG:" "$tmplog" >&2 2>/dev/null || true
         rm -f "$tmplog"
     fi
     
     # Verify connection was successful
-    if [ -z "$LDAP_FD" ] || [ "$LDAP_FD" = "" ]; then
+    if [ $connect_rc -ne 0 ] || [ -z "$LDAP_FD" ]; then
         log_error "ldap" "Unable to connect to the LDAP server"
         exit 1
     fi
     
-    # Prepare bind DN - convert username to proper LDAP DN format if needed
-    # Supports: username, user@domain.com, or full DN (CN=...)
+    # Discover real AD domain when -d was an IP (or after FQDN fallback)
+    if [ "$discover_domain" = "true" ]; then
+        local naming_ctx=""
+        if [ "$VERBOSE" = "true" ]; then
+            naming_ctx=$(ldap_discover_naming_context)
+        else
+            local tmplog="/tmp/bashhound_log_$$"
+            naming_ctx=$(ldap_discover_naming_context 2>"$tmplog")
+            grep -vE "INFO:|DEBUG:" "$tmplog" >&2 2>/dev/null || true
+            rm -f "$tmplog"
+        fi
+        if [ -z "$naming_ctx" ]; then
+            log_error "ldap" "Unable to discover domain from rootDSE (is LDAPS reachable?)"
+            ldap_disconnect
+            exit 1
+        fi
+        DOMAIN=$(naming_context_to_domain "$naming_ctx")
+        log_info "ldap" "Discovered domain: $DOMAIN ($naming_ctx)"
+    fi
+    
+    # Prepare bind DN
+    # Prefer UPN (user@domain) — works regardless of the user's OU, unlike CN=Users
+    # Also supports: user@domain, DOMAIN\user, or full DN (CN=...)
     local bind_dn="$USERNAME"
     
-    if [[ ! "$bind_dn" =~ @ ]] && [[ ! "$bind_dn" =~ ^CN= ]]; then
-        # Simple username -> Convert to CN=user,CN=Users,DC=domain,DC=local
-        bind_dn="CN=$USERNAME,CN=Users,$(echo "$DOMAIN" | sed 's/\./,DC=/g' | sed 's/^/DC=/')"
+    if [[ ! "$bind_dn" =~ @ ]] && [[ ! "$bind_dn" =~ \\ ]] && [[ ! "$bind_dn" =~ ^[Cc][Nn]= ]]; then
+        bind_dn="$USERNAME@$DOMAIN"
     fi
     
-    # Authenticate to LDAP server
+    # Authenticate to LDAP server — capture rc BEFORE any later command clobbers $?
+    local bind_rc=0
+    local bind_log="/tmp/bashhound_bind_$$"
     if [ "$VERBOSE" = "true" ]; then
-        ldap_bind "$bind_dn" "$PASSWORD"
+        ldap_bind "$bind_dn" "$PASSWORD" 2>"$bind_log" || bind_rc=$?
+        cat "$bind_log" >&2
     else
-        local tmplog="/tmp/bashhound_log_$$"
-        ldap_bind "$bind_dn" "$PASSWORD" 2>"$tmplog"
-        grep -vE "INFO:|DEBUG:" "$tmplog" >&2 2>/dev/null || true
-        rm -f "$tmplog"
+        ldap_bind "$bind_dn" "$PASSWORD" 2>"$bind_log" || bind_rc=$?
+        grep -vE "INFO:|DEBUG:" "$bind_log" >&2 2>/dev/null || true
     fi
     
-    # Check authentication result
-    if [ $? -ne 0 ]; then
+    # Auto-fallback to LDAPS when DC requires strong authentication (resultCode=8)
+    if [ $bind_rc -ne 0 ] && [ "$USE_LDAPS" != "true" ]; then
+        if grep -qE 'resultCode=8|Strong auth required' "$bind_log" 2>/dev/null; then
+            log_warn "ldap" "Strong authentication required — retrying with LDAPS (636)"
+            ldap_disconnect 2>/dev/null || true
+            USE_LDAPS=true
+            LDAP_PORT="636"
+            use_tls="true"
+            connect_rc=0
+            if [ "$VERBOSE" = "true" ]; then
+                ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls" || connect_rc=$?
+            else
+                local tmplog="/tmp/bashhound_log_$$"
+                ldap_connect "$LDAP_SERVER" "$LDAP_PORT" "$use_tls" 2>"$tmplog" || connect_rc=$?
+                grep -vE "INFO:|DEBUG:" "$tmplog" >&2 2>/dev/null || true
+                rm -f "$tmplog"
+            fi
+            if [ $connect_rc -eq 0 ] && [ -n "$LDAP_FD" ]; then
+                bind_rc=0
+                if [ "$VERBOSE" = "true" ]; then
+                    ldap_bind "$bind_dn" "$PASSWORD" 2>"$bind_log" || bind_rc=$?
+                    cat "$bind_log" >&2
+                else
+                    ldap_bind "$bind_dn" "$PASSWORD" 2>"$bind_log" || bind_rc=$?
+                    grep -vE "INFO:|DEBUG:" "$bind_log" >&2 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+    rm -f "$bind_log"
+    
+    if [ $bind_rc -ne 0 ]; then
         log_error "ldap" "Authentication failed"
         ldap_disconnect
         exit 1
@@ -323,134 +472,77 @@ main() {
     log_info "ldap" "Starting data collection..."
     log_info "ldap" "Ldap filter : (objectClass=*)"
     
-    local raw_data=""
-    
     # -------------------------------------------------------------------------
     # DATA COLLECTION PHASE
-    # Execute collection functions based on selected collection method
-    # Each collector queries LDAP and stores results in temporary files
-    # The '|| true' ensures script continues even if individual queries fail
     # -------------------------------------------------------------------------
     case "$COLLECTION_METHOD" in
-        # All: Complete collection (default)
-        # Collects: domain, users, groups, computers, GPOs, OUs, containers, trusts, AD CS
-        All|all|ALL)
-            if [ "$VERBOSE" = "true" ]; then
-                collector_init_domain "$DOMAIN" 2>&1
-                collect_domain_info 2>&1 || true
-                collect_users 2>&1 || true
-                collect_groups 2>&1 || true
-                collect_computers 2>&1 || true
-                collect_gpos 2>&1 || true
-                collect_ous 2>&1 || true
-                collect_containers 2>&1 || true
-                collect_trusts 2>&1 || true
-                collect_cert_templates 2>&1 || true
-                collect_enterprise_cas 2>&1 || true
-                collect_ntauthstores 2>&1 || true
-                collect_aiacas 2>&1 || true
-                collect_rootcas 2>&1 || true
-                collect_issuancepolicies 2>&1 || true
-            else
-                collector_init_domain "$DOMAIN" >/dev/null 2>&1 || true
-                collect_domain_info >/dev/null 2>&1 || true
-                collect_users >/dev/null 2>&1 || true
-                collect_groups >/dev/null 2>&1 || true
-                collect_computers >/dev/null 2>&1 || true
-                collect_gpos >/dev/null 2>&1 || true
-                collect_ous >/dev/null 2>&1 || true
-                collect_containers >/dev/null 2>&1 || true
-                collect_trusts >/dev/null 2>&1 || true
-                collect_cert_templates >/dev/null 2>&1 || true
-                collect_enterprise_cas >/dev/null 2>&1 || true
-                collect_ntauthstores >/dev/null 2>&1 || true
-                collect_aiacas >/dev/null 2>&1 || true
-                collect_rootcas >/dev/null 2>&1 || true
-                collect_issuancepolicies >/dev/null 2>&1 || true
-            fi
+        All|all|ALL|DCOnly|dconly|DCONLY)
+            collect_all_ldap
             ;;
-        # DCOnly: Same as All but designed for DC-only enumeration
-        # No difference in current implementation (sessions not implemented)
-        DCOnly|dconly)
-            if [ "$VERBOSE" = "true" ]; then
-                collector_init_domain "$DOMAIN" 2>&1
-                collect_domain_info 2>&1 || true
-                collect_users 2>&1 || true
-                collect_groups 2>&1 || true
-                collect_computers 2>&1 || true
-                collect_gpos 2>&1 || true
-                collect_ous 2>&1 || true
-                collect_containers 2>&1 || true
-                collect_trusts 2>&1 || true
-                collect_cert_templates 2>&1 || true
-                collect_enterprise_cas 2>&1 || true
-                collect_ntauthstores 2>&1 || true
-                collect_aiacas 2>&1 || true
-                collect_rootcas 2>&1 || true
-                collect_issuancepolicies 2>&1 || true
-            else
-                collector_init_domain "$DOMAIN" >/dev/null 2>&1 || true
-                collect_domain_info >/dev/null 2>&1 || true
-                collect_users >/dev/null 2>&1 || true
-                collect_groups >/dev/null 2>&1 || true
-                collect_computers >/dev/null 2>&1 || true
-                collect_gpos >/dev/null 2>&1 || true
-                collect_ous >/dev/null 2>&1 || true
-                collect_containers >/dev/null 2>&1 || true
-                collect_trusts >/dev/null 2>&1 || true
-                collect_cert_templates >/dev/null 2>&1 || true
-                collect_enterprise_cas >/dev/null 2>&1 || true
-                collect_ntauthstores >/dev/null 2>&1 || true
-                collect_aiacas >/dev/null 2>&1 || true
-                collect_rootcas >/dev/null 2>&1 || true
-                collect_issuancepolicies >/dev/null 2>&1 || true
-            fi
+        LdapOnly|ldaponly|LDAPONLY)
+            run_collector collector_init_domain_wrapper
+            run_collector collect_domain_info
+            run_collector collect_users
+            run_collector collect_groups
+            run_collector collect_computers
+            run_collector collect_gpos
+            run_collector collect_ous
+            run_collector collect_containers
+            run_collector collect_trusts
+            run_collector collect_sites
+            run_collector collect_siteservers
             ;;
-        # Trusts: Collect only domain trust relationships
-        Trusts|trusts)
-            if [ "$VERBOSE" = "true" ]; then
-                collector_init_domain "$DOMAIN" 2>&1
-                collect_trusts 2>&1 || true
-            else
-                collector_init_domain "$DOMAIN" >/dev/null 2>&1 || true
-                collect_trusts >/dev/null 2>&1 || true
-            fi
+        Group|group|GROUP)
+            run_collector collector_init_domain_wrapper
+            run_collector collect_domain_info
+            run_collector collect_groups
             ;;
-        # Unknown method: fallback to minimal collection
+        Trusts|trusts|TRUSTS)
+            run_collector collector_init_domain_wrapper
+            run_collector collect_domain_info
+            run_collector collect_trusts
+            ;;
+        ACL|acl)
+            run_collector collector_init_domain_wrapper
+            run_collector collect_domain_info
+            run_collector collect_users
+            run_collector collect_groups
+            run_collector collect_computers
+            run_collector collect_gpos
+            run_collector collect_ous
+            run_collector collect_containers
+            ;;
+        Session|session|LoggedOn|loggedon)
+            log_warn "main" "Session/LoggedOn collection requires RPC (not available in pure Bash)"
+            log_warn "main" "Falling back to LdapOnly — use RustHound-CE for sessions"
+            run_collector collector_init_domain_wrapper
+            run_collector collect_domain_info
+            run_collector collect_users
+            run_collector collect_computers
+            ;;
         *)
-            log_warn "main" "Unknown collection method, use of 'All'"
-            if [ "$VERBOSE" = "true" ]; then
-                collector_init_domain "$DOMAIN" 2>&1
-                collect_users 2>&1 || true
-            else
-                collector_init_domain "$DOMAIN" >/dev/null 2>&1 || true
-                collect_users >/dev/null 2>&1 || true
-            fi
+            log_warn "main" "Unknown collection method '$COLLECTION_METHOD', using All"
+            collect_all_ldap
             ;;
     esac
     
-    log_info "ldap" "All data collected for NamingContext DC=$(echo "$DOMAIN" | tr '.' ',DC=')"
+    log_info "ldap" "All data collected for NamingContext $(echo "$DOMAIN" | sed 's/\./,DC=/g; s/^/DC=/')"
     
     # Close LDAP connection - data collection is complete
     ldap_unbind 2>&1 | grep -v "INFO:" >&2
     
     # -------------------------------------------------------------------------
     # EXPORT PHASE
-    # Parse collected data from temporary files and export to BloodHound CE
-    # compatible JSON files (v6 format)
     # -------------------------------------------------------------------------
     log_info "export" "Starting the LDAP objects parsing..."
     
-    local output_prefix="bloodhound"
-    # export_create_json_files returns list of created files
-    local created_files=($(export_create_json_files "$DOMAIN" "$output_prefix" "$VERSION" 2>&1 | grep -v "INFO:"))
+    # Write JSON into the requested output directory (RustHound-CE -o)
+    local output_prefix="${OUTPUT_DIR%/}/bloodhound"
+    local created_files=()
+    while IFS= read -r f; do
+        [ -n "$f" ] && created_files+=("$f")
+    done < <(export_create_json_files "$DOMAIN" "$output_prefix" "$VERSION" 2>&1 | grep -v "INFO:")
     
-    # -------------------------------------------------------------------------
-    # COUNT EXPORTED OBJECTS
-    # Extract count from metadata in each JSON file for summary display
-    # Using specific files from created_files to avoid counting old files
-    # -------------------------------------------------------------------------
-    # Extract counts from the newly created files only
     local users_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_users_' | head -1)
     local groups_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_groups_' | head -1)
     local computers_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_computers_' | head -1)
@@ -458,6 +550,8 @@ main() {
     local gpos_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_gpos_' | head -1)
     local ous_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_ous_' | head -1)
     local containers_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_containers_' | head -1)
+    local sites_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_sites_' | head -1)
+    local siteservers_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_siteservers_' | head -1)
     
     local certtemplates_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_certtemplates_' | head -1)
     local enterprisecas_file=$(printf '%s\n' "${created_files[@]}" | grep 'bloodhound_enterprisecas_' | head -1)
@@ -473,6 +567,8 @@ main() {
     local gpos_count=$([ -f "$gpos_file" ] && jq '.meta.count' "$gpos_file" 2>/dev/null || echo 0)
     local ous_count=$([ -f "$ous_file" ] && jq '.meta.count' "$ous_file" 2>/dev/null || echo 0)
     local containers_count=$([ -f "$containers_file" ] && jq '.meta.count' "$containers_file" 2>/dev/null || echo 0)
+    local sites_count=$([ -f "$sites_file" ] && jq '.meta.count' "$sites_file" 2>/dev/null || echo 0)
+    local siteservers_count=$([ -f "$siteservers_file" ] && jq '.meta.count' "$siteservers_file" 2>/dev/null || echo 0)
     local certtemplates_count=$([ -f "$certtemplates_file" ] && jq '.meta.count' "$certtemplates_file" 2>/dev/null || echo 0)
     local enterprisecas_count=$([ -f "$enterprisecas_file" ] && jq '.meta.count' "$enterprisecas_file" 2>/dev/null || echo 0)
     local ntauthstores_count=$([ -f "$ntauthstores_file" ] && jq '.meta.count' "$ntauthstores_file" 2>/dev/null || echo 0)
@@ -483,80 +579,101 @@ main() {
     log_info "export" "Parsing LDAP objects finished!"
     
     # -------------------------------------------------------------------------
-    # CREATE ZIP ARCHIVE
-    # Package all JSON files into a single ZIP for easy upload to BloodHound
+    # CREATE ZIP ARCHIVE / SUMMARY
     # -------------------------------------------------------------------------
+    print_collection_summary() {
+        log_info "export" "$users_count users parsed!"
+        log_info "export" "$groups_count groups parsed!"
+        log_info "export" "$computers_count computers parsed!"
+        log_info "export" "$ous_count ous parsed!"
+        log_info "export" "$domains_count domains parsed!"
+        log_info "export" "$gpos_count gpos parsed!"
+        log_info "export" "$containers_count containers parsed!"
+        [ "${sites_count:-0}" -gt 0 ] 2>/dev/null && log_info "export" "$sites_count sites parsed!"
+        [ "${siteservers_count:-0}" -gt 0 ] 2>/dev/null && log_info "export" "$siteservers_count siteservers parsed!"
+        [ "$ntauthstores_count" -gt 0 ] 2>/dev/null && log_info "export" "$ntauthstores_count ntauthstores parsed!"
+        [ "$aiacas_count" -gt 0 ] 2>/dev/null && log_info "export" "$aiacas_count aiacas parsed!"
+        [ "$rootcas_count" -gt 0 ] 2>/dev/null && log_info "export" "$rootcas_count rootcas parsed!"
+        [ "$enterprisecas_count" -gt 0 ] 2>/dev/null && log_info "export" "$enterprisecas_count enterprisecas parsed!"
+        [ "$certtemplates_count" -gt 0 ] 2>/dev/null && log_info "export" "$certtemplates_count certtemplates parsed!"
+        [ "$issuancepolicies_count" -gt 0 ] 2>/dev/null && log_info "export" "$issuancepolicies_count issuancepolicies parsed!"
+        if [ -f "$domains_file" ]; then
+            local trusts_count=$(jq '[.data[].Trusts | length] | add // 0' "$domains_file" 2>/dev/null || echo 0)
+            if [ "$trusts_count" != "null" ] && [ "$trusts_count" -gt 0 ] 2>/dev/null; then
+                log_info "export" "$trusts_count domain trust(s) found!"
+            fi
+        fi
+    }
+    
+    cleanup_tmp_collection() {
+        rm -f "/tmp/bashhound_users_$$" "/tmp/bashhound_groups_$$" "/tmp/bashhound_computers_$$" \
+              "/tmp/bashhound_domains_$$" "/tmp/bashhound_gpos_$$" "/tmp/bashhound_ous_$$" \
+              "/tmp/bashhound_containers_$$" "/tmp/bashhound_trusts_$$" "/tmp/bashhound_aces_$$" \
+              "/tmp/bashhound_certtemplates_$$" "/tmp/bashhound_enterprisecas_$$" \
+              "/tmp/bashhound_ntauthstores_$$" "/tmp/bashhound_aiacas_$$" \
+              "/tmp/bashhound_rootcas_$$" "/tmp/bashhound_issuancepolicies_$$" \
+              "/tmp/bashhound_sites_$$" "/tmp/bashhound_siteservers_$$" 2>/dev/null
+    }
+    
     if [ ${#created_files[@]} -gt 0 ]; then
         local timestamp=$(date +%Y%m%d_%H%M%S)
         local domain_clean=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | tr '.' '-')
-        local zip_filename="${timestamp}_${domain_clean}_bashhound.zip"
-        if command -v zip >/dev/null 2>&1; then
-            zip -q "$zip_filename" "${created_files[@]}" 2>/dev/null
-            if [ $? -eq 0 ]; then
-                log_info "export" "$users_count users parsed!"
-                log_info "export" "$groups_count groups parsed!"
-                log_info "export" "$computers_count computers parsed!"
-                log_info "export" "$ous_count ous parsed!"
-                log_info "export" "$domains_count domains parsed!"
-                log_info "export" "$gpos_count gpos parsed!"
-                log_info "export" "$containers_count containers parsed!"
-                [ "$ntauthstores_count" -gt 0 ] && log_info "export" "$ntauthstores_count ntauthstores parsed!"
-                [ "$aiacas_count" -gt 0 ] && log_info "export" "$aiacas_count aiacas parsed!"
-                [ "$rootcas_count" -gt 0 ] && log_info "export" "$rootcas_count rootcas parsed!"
-                [ "$enterprisecas_count" -gt 0 ] && log_info "export" "$enterprisecas_count enterprisecas parsed!"
-                [ "$certtemplates_count" -gt 0 ] && log_info "export" "$certtemplates_count certtemplates parsed!"
-                [ "$issuancepolicies_count" -gt 0 ] && log_info "export" "$issuancepolicies_count issuancepolicies parsed!"
-                
-                # Count trusts only from the newly created domain file
-                if [ -f "$domains_file" ]; then
-                    local trusts_count=$(jq '[.data[].Trusts | length] | add // 0' "$domains_file" 2>/dev/null || echo 0)
-                    if [ "$trusts_count" != "null" ] && [ "$trusts_count" -gt 0 ] 2>/dev/null; then
-                        log_info "export" "$trusts_count domain trust(s) found!"
-                    fi
-                fi
-                
+        local zip_filename="${OUTPUT_DIR%/}/${timestamp}_${domain_clean}_bashhound.zip"
+        
+        if [ "$DO_ZIP" = "true" ] && command -v zip >/dev/null 2>&1; then
+            # zip with basenames from the output directory
+            local zip_ok=1
+            (
+                cd "${OUTPUT_DIR%/}" 2>/dev/null || exit 1
+                basenames=()
+                for f in "${created_files[@]}"; do
+                    basenames+=("$(basename "$f")")
+                done
+                zip -q "$(basename "$zip_filename")" "${basenames[@]}"
+            ) && zip_ok=0
+            if [ $zip_ok -eq 0 ] && [ -f "$zip_filename" ]; then
+                print_collection_summary
                 log_info "export" "$zip_filename created!"
                 echo ""
                 local bashhound_color='\033[38;2;0;229;142m'
                 local ce_color='\033[38;2;255;165;0m'
                 local reset='\033[0m'
                 echo -e "${bashhound_color}BashHound${reset}-${ce_color}CE${reset} Collection Completed at $(date '+%H:%M:%S on %m/%d/%y')! Happy Graphing!"
-                
-                # Cleanup temporary collection files
-                rm -f "/tmp/bashhound_users_$$" "/tmp/bashhound_groups_$$" "/tmp/bashhound_computers_$$" \
-                      "/tmp/bashhound_domains_$$" "/tmp/bashhound_gpos_$$" "/tmp/bashhound_ous_$$" \
-                      "/tmp/bashhound_containers_$$" "/tmp/bashhound_trusts_$$" "/tmp/bashhound_aces_$$" \
-                      "/tmp/bashhound_certtemplates_$$" "/tmp/bashhound_enterprisecas_$$" \
-                      "/tmp/bashhound_ntauthstores_$$" "/tmp/bashhound_aiacas_$$" \
-                      "/tmp/bashhound_rootcas_$$" "/tmp/bashhound_issuancepolicies_$$" 2>/dev/null
-                
+                cleanup_tmp_collection
                 if [ "$ZIP_ONLY" = "true" ]; then
                     rm -f "${created_files[@]}"
                 fi
             else
-                log_warn "export" "Failed to create the ZIP, JSON files remain"
-                for file in "${created_files[@]}"; do
-                    local file_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null)
-                    echo "      - $file ($file_size octets)"
-                done
+                # Fallback: zip with full paths from CWD
+                zip -q "$zip_filename" "${created_files[@]}" 2>/dev/null
+                if [ $? -eq 0 ]; then
+                    print_collection_summary
+                    log_info "export" "$zip_filename created!"
+                    echo ""
+                    echo -e "\033[38;2;0;229;142mBashHound\033[0m-\033[38;2;255;165;0mCE\033[0m Collection Completed at $(date '+%H:%M:%S on %m/%d/%y')! Happy Graphing!"
+                    cleanup_tmp_collection
+                    [ "$ZIP_ONLY" = "true" ] && rm -f "${created_files[@]}"
+                else
+                    log_warn "export" "Failed to create the ZIP, JSON files remain"
+                    print_collection_summary
+                    cleanup_tmp_collection
+                fi
             fi
         else
-            log_warn "export" "'zip' not found, individual JSON files remain"
-            echo "═══════════════════════════════════════════════════════════"
-            echo "[+] Collection completed successfully!"
-            echo "    Created files:"
-            for file in "${created_files[@]}"; do
-                local file_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null)
-                echo "      - $file ($file_size octets)"
-            done
-            echo "═══════════════════════════════════════════════════════════"
+            print_collection_summary
+            if [ "$DO_ZIP" = "true" ]; then
+                log_warn "export" "'zip' not found, individual JSON files remain in $OUTPUT_DIR"
+            else
+                log_info "export" "JSON files written to $OUTPUT_DIR (zip disabled)"
+            fi
+            cleanup_tmp_collection
             echo ""
-            echo "You can now import these files into BloodHound."
-            echo "Install 'zip' to automatically create a ZIP archive."
+            echo -e "\033[38;2;0;229;142mBashHound\033[0m-\033[38;2;255;165;0mCE\033[0m Collection Completed at $(date '+%H:%M:%S on %m/%d/%y')! Happy Graphing!"
         fi
     else
         log_warn "export" "No data collected"
         echo "═══════════════════════════════════════════════════════════"
+        cleanup_tmp_collection
     fi
 }
 

@@ -17,55 +17,74 @@
 
 ## Description
 
-BashHound-CE is a BloodHound Community Edition data collector written in Bash, inspired by [RustHound](https://github.com/NH-RED-TEAM/RustHound) and [SharpHound](https://github.com/SpecterOps/SharpHound). It is designed to be compatible with Linux. It generates all the JSON files (v6 format) that can be analyzed by BloodHound CE.
+BashHound-CE is a BloodHound Community Edition data collector written in pure Bash, inspired by [RustHound-CE](https://github.com/g0h4n/RustHound-CE) and [SharpHound](https://github.com/SpecterOps/SharpHound). It generates BloodHound CE JSON files (v6) including AD CS and Sites.
 
 **BashHound-CE vs BashHound:**
-- **BashHound-CE**: Exports data in BloodHound CE format (version 6) - for BloodHound Community Edition
-- **BashHound**: Exports data in legacy BloodHound format (version 5) - for classic BloodHound
-
-BashHound was created as a technical challenge rather than for real-world use. Although the tool works, it is incomplete and not fully functional for advanced usage. Updates will be released regularly to improve it and make it increasingly functional.
+- **BashHound-CE**: BloodHound CE format (version 6)
+- **BashHound**: Legacy BloodHound format (version 5)
 
 ---
 
 ## Usage
 
-### Standart
+### Quick start (RustHound-CE style)
 ```bash
-bashhound-ce -d <domain.local> -u <user> -p <password> -f <dc.domain.local> 
+# Domain + DC IP + LDAPS
+./bashhound-ce -d ping.htb -u 'c.roberts' -p 'Passw0rd' -i 10.129.245.56 --ldaps -z
+
+# Only the DC IP — domain is auto-discovered via rootDSE
+./bashhound-ce -d 10.129.245.56 -u 'c.roberts' -p 'Passw0rd' --ldaps
+
+# Output directory + zip-only
+./bashhound-ce -d ping.htb -u user -p pass -i 10.0.0.10 --ldaps -o /tmp/bh -z --zip-only
 ```
 
 ### Options
-```bash
--c, --collection METHOD
-Collection Methods:
-    All       - Collects all data (default)
-    DCOnly    - Collects only from the DC (no sessions)
-    Session   - Collects only sessions
-    Trusts    - Collects only trusts
-    ACL       - Collects only ACLs
-    Group     - Collects only group memberships
-
---zip-only      Deletes JSON files after creating the ZIP file
---port          PORT LDAP port (default: 389 for LDAP, 636 for LDAPS)
---ldaps         Use LDAPS (TLS) - equivalent to --port 636
---no-tls        Force LDAP without TLS even on port 636
+```text
+-d, --domain DOMAIN       AD domain or DC IP (auto-discovers naming context)
+-u, --ldapuser USER       Username (user, user@domain, DOMAIN\user)
+-p, --ldappassword PASS   Password (prompted if omitted)
+-f, --ldapfqdn FQDN       Domain Controller FQDN
+-i, --ldapip IP           Domain Controller IP
+-P, --ldapport PORT       LDAP port (default 389 / 636 with --ldaps)
+-o, --output DIR          Output directory (default: .)
+-c, --collection METHOD   All, DCOnly, LdapOnly, Group, Trusts, ACL
+-z, --zip                 Create ZIP archive (default: on)
+--zip-only                Delete JSON files after ZIP
+--ldaps                   Force LDAPS (port 636)
+--no-tls                  Force plain LDAP
+-v, --verbose             Debug output
 ```
+
+If the DC answers `strongAuthRequired` on port 389, BashHound-CE automatically retries over LDAPS.
+
+### Collection methods
+| Method   | What it collects                                      |
+|----------|--------------------------------------------------------|
+| All      | Full LDAP + AD CS + Sites/SiteServers (default)        |
+| DCOnly   | Same as All (no member-machine RPC in pure Bash)       |
+| LdapOnly | Core LDAP objects + Sites (no AD CS extras)            |
+| Group    | Domain + groups                                        |
+| Trusts   | Domain trusts                                          |
+| ACL      | Users/groups/computers/OUs/GPOs/containers for ACLs    |
+| Session  | Not available in Bash — use RustHound-CE               |
+
+### Collected object types
+Users, Groups, Computers, Domains, OUs, GPOs, Containers, Trusts, Sites, SiteServers, CertTemplates, EnterpriseCAs, NTAuthStores, AIA CAs, Root CAs, IssuancePolicies.
 
 ---
 
 ## Disclaimer
 
-<div style="border: 2px solid red; background-color: #ffe6e6; padding: 10px; border-radius: 8px;">
-  All tests were carried out on the DarkZero machine on Hack The Box. “TODO” notes have been added to the code to make it compatible with any server.
-</div>
+Authorized testing only. Use on environments you own or have permission to assess.
 
 ---
 
 ## Related Projects
 
-- [RustHound](https://github.com/NH-RED-TEAM/RustHound) - BloodHound collector written in Rust
-- [SharpHound](https://github.com/SpecterOps/SharpHound) - Official BloodHound collector written in C#
-- [BloodHound](https://github.com/BloodHoundAD/BloodHound) - Active Directory relationship analysis tool
+- [RustHound-CE](https://github.com/g0h4n/RustHound-CE) - BloodHound CE collector in Rust
+- [SharpHound](https://github.com/SpecterOps/SharpHound) - Official BloodHound collector
+- [BloodHound](https://github.com/BloodHoundAD/BloodHound) - AD relationship analysis
 
 ---
 
